@@ -31,57 +31,43 @@ export class DefaultHandler implements LambdaInterface {
             const action = body.action;
             const roomId = body.roomId;
 
-            // Heartbeats only exist to keep the connection from idling out.
+            // Keeps the connection from idling out. The reply lets the client tell a live connection from a dead one.
             if (action === 'heartbeat') {
+                await send(connectionId, "pong", {});
+                return { statusCode: 200 }
+            }
+
+            logger.info("Request received", connectionId, body)
+
+            if (action === 'join') {
+                await handleUserJoin(body.displayName, roomId, connectionId, body.userId, body.sittingOut === true);
                 return { statusCode: 200 }
             }
 
             const connections = await getRoomConnections(roomId);
 
-            logger.info("Request received", connectionId, body)
+            // The sender believes they are in the room, so ignoring them would leave them stuck.
+            if (!connections.some(c => c.connectionId.S == connectionId)) {
+                logger.info(connectionId + " is not part of room " + roomId);
+                await send(connectionId, "rejoin", {});
+                return { statusCode: 200 }
+            }
 
             switch (action) {
-                case 'join':
-                    if(!await isUserInRoom(roomId, connectionId)) {
-                        await handleUserJoin(body.displayName, roomId, connectionId, body.userId, body.sittingOut === true);
-                    } else {
-                        logger.info(connectionId + " is already in the room");
-                    }
-                    break;
                 case 'card':
-                    if(await isUserInRoom(roomId, connectionId)) {
-                        await handleSetCard(roomId, connections, body.name);
-                    } else {
-                        logger.info(connectionId + " is not part of room " + roomId);
-                    }
+                    await handleSetCard(roomId, connections, body.name);
                     break;
                 case 'vote':
-                    if(await isUserInRoom(roomId, connectionId)) {
-                        await handleVote(body.vote, connections, roomId, connectionId, body.userId);
-                    } else {
-                        logger.info(connectionId + " is not part of room " + roomId);
-                    }
+                    await handleVote(body.vote, connections, roomId, body.userId);
                     break;
                 case 'show':
-                    if(await isUserInRoom(roomId, connectionId)) {
-                        await showVotes(roomId, connections);
-                    } else {
-                        logger.info(connectionId + " is not part of room " + roomId);
-                    }
+                    await showVotes(roomId, connections);
                     break;
                 case 'sit-out':
-                    if(await isUserInRoom(roomId, connectionId)) {
-                        await handleSitOut(roomId, connections, body.userId, body.sittingOut === true);
-                    } else {
-                        logger.info(connectionId + " is not part of room " + roomId);
-                    }
+                    await handleSitOut(roomId, connections, body.userId, body.sittingOut === true);
                     break;
                 case 'jira':
-                    if(await isUserInRoom(roomId, connectionId)) {
-                        await jira(roomId, connections, body.jql, body.userId, connectionId);
-                    } else {
-                        logger.info(connectionId + " is not part of room " + roomId);
-                    }
+                    await jira(roomId, body.jql, body.userId, connectionId);
                     break;
                 default:
                     logger.error("Unknown event " + action);
@@ -98,11 +84,10 @@ export class DefaultHandler implements LambdaInterface {
 }
 
 
-async function jira(roomId, connections, jql, userId, connectionId) {
+async function jira(roomId, jql, userId, connectionId) {
     logger.info("Entry jira, roomId=" + roomId + " jql=" + jql + ", userId=" + userId)
-    // Only the person who asked needs to hear that it failed.
-    const fail = (error: string) =>
-        broadcast("jira", { items: [], error }, [{ connectionId: { S: connectionId } }]);
+    // Only the person who asked gets an answer: ticket titles may be private to them.
+    const fail = (error: string) => send(connectionId, "jira", { items: [], error });
 
     const query = await dynamodbClient.send(new QueryCommand({
         TableName: jiraTable,
@@ -150,12 +135,12 @@ async function jira(roomId, connections, jql, userId, connectionId) {
             return;
         }
 
-        await broadcast("jira", {
+        await send(connectionId, "jira", {
             items: json.issues?.map(issue => ({
                 key: issue.key,
                 summary: issue.fields.summary
             })) ?? []
-        }, connections);
+        });
     } catch (err) {
         logger.error("Jira search failed: " + err.message)
         await fail("Jira could not be reached. Try again.");
@@ -171,12 +156,15 @@ async function getVotedUsers(roomId: string): Promise<string[]> {
 
 async function handleSetCard(roomId: string, connections: any, name: string) {
     logger.info("Entry handleSetCard")
+    // Clear the last round before announcing the next, or a quick vote is deleted with the old ones.
+    await resetVotes(roomId)
     await dynamodbClient.send(new UpdateItemCommand({
         TableName: roomTable,
         Key: {
             roomId: { S: roomId },
         },
-        UpdateExpression: "SET ticketName = :name",
+        UpdateExpression: "SET ticketName = :name REMOVE revealed",
+        ConditionExpression: "attribute_exists(roomId)",
         ExpressionAttributeValues: {
             ":name": { S: name },
         },
@@ -185,16 +173,34 @@ async function handleSetCard(roomId: string, connections: any, name: string) {
     await broadcast("card", {
         name: name
     }, connections);
-
-    await resetVotes(roomId)
 }
 
 async function showVotes(roomId: string, connections: any) {
     logger.info("Entry showVotes, roomId=" + roomId)
+    const room = (await getRoom(roomId)).Items?.[0];
+    if (room?.revealed) {
+        // Already turned over, for example by a double click. There are no votes left to count.
+        await broadcast("show", JSON.parse(room.revealed.S), connections);
+        return;
+    }
+
     const votes = await getVotes(roomId);
     const result = votes.Items.map(item => ({
         userId: item.connectionId.S,
         vote: item.vote.S,
+    }));
+
+    // Kept with the room, so that someone who joins or refreshes now sees the results too.
+    await dynamodbClient.send(new UpdateItemCommand({
+        TableName: roomTable,
+        Key: {
+            roomId: { S: roomId },
+        },
+        UpdateExpression: "SET revealed = :revealed",
+        ConditionExpression: "attribute_exists(roomId)",
+        ExpressionAttributeValues: {
+            ":revealed": { S: JSON.stringify(result) },
+        },
     }));
 
     await resetVotes(roomId);
@@ -206,31 +212,36 @@ async function resetVotes(roomId: string) {
 
     const queryResult = await dynamodbClient.send(new QueryCommand({
         TableName: voteTable,
+        ConsistentRead: true,
         KeyConditionExpression: "roomId = :roomId",
         ExpressionAttributeValues: {
             ":roomId": { S: roomId },
         },
     }));
 
-    if (queryResult.Items) {
-        for (const item of queryResult.Items) {
-            const connectionId = item.connectionId.S;
-            await dynamodbClient.send(new DeleteItemCommand({
-                TableName: voteTable,
-                Key: {
-                    roomId: { S: roomId },
-                    connectionId: { S: connectionId },
-                },
-            }));
-        }
-    }
+    await Promise.all((queryResult.Items ?? []).map(item =>
+        dynamodbClient.send(new DeleteItemCommand({
+            TableName: voteTable,
+            Key: {
+                roomId: { S: roomId },
+                connectionId: { S: item.connectionId.S },
+            },
+        }))
+    ));
 
     logger.info("Deleted all votes for roomId:", roomId);
 }
 
 
-async function handleVote(vote: string, connections: any, roomId: string, connectionId: string, userId: string) {
+async function handleVote(vote: string, connections: any, roomId: string, userId: string) {
     logger.info("Entry handleVote")
+    const room = (await getRoom(roomId)).Items?.[0];
+    if (!room || room.revealed) {
+        // Sent just as the cards were turned over, so it is too late to count.
+        logger.info("Voting is closed in room " + roomId);
+        return;
+    }
+
     await dynamodbClient.send(new PutItemCommand({
         TableName: voteTable,
         Item: {
@@ -293,10 +304,14 @@ async function handleSitOut(roomId: string, connections: any, userId: string, si
 
 async function handleUserJoin(displayName: string, roomId: string, connectionId: string, userId: string, sittingOut: boolean) {
     logger.info("Entry handleUserJoin")
+    const room = (await getRoom(roomId)).Items?.[0];
+    if (!room) {
+        await send(connectionId, "room-missing", {});
+        return;
+    }
+
     await saveConnection(roomId, connectionId, displayName, userId, sittingOut);
 
-    const rooms = await getRoom(roomId);
-    const room = rooms.Items[0]
     const roomName = room.roomName.S;
     const cards = room.cards.L;
     const connections = await getRoomConnections(roomId);
@@ -320,22 +335,17 @@ async function handleUserJoin(displayName: string, roomId: string, connectionId:
 
 
     logger.info("Sending state")
-    await apiGateway.postToConnection({
-        ConnectionId: connectionId,
-        Data: JSON.stringify({
-            event: "state",
-            data: {
-                roomName: roomName,
-                cards: cards.map(item => item.S),
-                card: card,
-                participants: uniqueParticipants,
-                votes: votes,
-                ownerUUID: ownerUUID
-            }
-        })
-    }).promise();
+    await send(connectionId, "state", {
+        roomName: roomName,
+        cards: cards.map(item => item.S),
+        card: card,
+        participants: uniqueParticipants,
+        votes: votes,
+        revealed: room.revealed ? JSON.parse(room.revealed.S) : null,
+        ownerUUID: ownerUUID
+    });
 
-    await broadcastUserJoin(roomId, displayName, userId, sittingOut, connections);
+    await broadcast("user-join", { displayName, userId, sittingOut }, connections);
 }
 
 async function removeUser(roomId: string, connectionId: string) {
@@ -355,51 +365,35 @@ async function removeUser(roomId: string, connectionId: string) {
     }));
 }
 
-async function broadcastUserJoin(roomId: string, displayName: string, userId: string, sittingOut: boolean, roomConnections: any) {
-    logger.info("Entry broadcastUserJoin")
-    for (const connection of roomConnections) {
-        const connectionId = connection.connectionId.S;
-        try {
-            await apiGateway.postToConnection({
-                ConnectionId: connectionId,
-                Data: JSON.stringify({
-                    event: "user-join",
-                    data: {
-                        displayName: displayName,
-                        userId: userId,
-                        sittingOut: sittingOut
-                    }
-                })
-            }).promise();
-        } catch (err) {
-            logger.error("Failed to send message to " + connectionId + ": " + err.message)
-            await removeUser(roomId, connectionId);
-        }
+/** Sends one message. Returns false only when the connection no longer exists. */
+async function send(connectionId: string, event: string, data: any): Promise<boolean> {
+    try {
+        await apiGateway.postToConnection({
+            ConnectionId: connectionId,
+            Data: JSON.stringify({ event, data })
+        }).promise();
+    } catch (err) {
+        logger.error("Failed to send message to " + connectionId + ": " + err.message)
+        return err.statusCode !== 410;
     }
+    return true;
 }
 
 async function broadcast(event: string, data: any, roomConnections: any) {
     logger.info("Entry broadcast")
-    for (const connection of roomConnections) {
-        const connectionId = connection.connectionId.S;
-        try {
-            await apiGateway.postToConnection({
-                ConnectionId: connectionId,
-                Data: JSON.stringify({
-                    event: event,
-                    data: data
-                })
-            }).promise();
-        } catch (err) {
-            logger.error("Failed to send message to " + connectionId + ": " + err.message)
+    await Promise.all(roomConnections.map(async connection => {
+        // Only forget connections that are gone. Any other failure may be a blip on one that still works.
+        if (!await send(connection.connectionId.S, event, data)) {
+            await removeUser(connection.roomId.S, connection.connectionId.S);
         }
-    }
+    }));
 }
 
 async function getRoom(roomId: string) {
     logger.info("Entry getRoom")
     return await dynamodbClient.send(new QueryCommand({
         TableName: roomTable,
+        ConsistentRead: true,
         KeyConditionExpression: "roomId = :roomId",
         ExpressionAttributeValues: {
             ':roomId': {
@@ -413,6 +407,7 @@ async function getVotes(roomId: string) {
     logger.info("Entry getVotes roomId=" + roomId)
     return await dynamodbClient.send(new QueryCommand({
         TableName: voteTable,
+        ConsistentRead: true,
         KeyConditionExpression: "roomId = :roomId",
         ExpressionAttributeValues: {
             ":roomId": {
@@ -452,10 +447,10 @@ async function saveConnection(roomId: string, connectionId: string, displayName:
 
 async function getRoomConnections(roomId: string) {
     logger.info("Entry getRoomConnections")
-    await sleep(1000);
+    // Reads the table rather than the index, which can lag behind and miss someone who has just joined.
     const result = await dynamodbClient.send(new QueryCommand({
         TableName: connectionsTable,
-        IndexName: "roomId-index",
+        ConsistentRead: true,
         KeyConditionExpression: "roomId = :roomId",
         ExpressionAttributeValues: {
             ':roomId': {
@@ -464,27 +459,6 @@ async function getRoomConnections(roomId: string) {
         },
     }));
     return result.Items ?? [];
-}
-
-async function isUserInRoom(roomId: string, connectionId: string) {
-    logger.info("Entry isUserInRoom")
-    const result = await dynamodbClient.send(new QueryCommand({
-        TableName: connectionsTable,
-        KeyConditionExpression: "roomId = :roomId AND connectionId = :connectionId",
-        ExpressionAttributeValues: {
-            ':roomId': {
-                S: roomId
-            },
-            ':connectionId': {
-                S: connectionId
-            }
-        },
-    }));
-    return result.Count > 0;
-}
-
-function sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function getTTL() {

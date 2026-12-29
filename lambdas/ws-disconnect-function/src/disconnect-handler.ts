@@ -15,6 +15,7 @@ const apiGateway = new AWS.ApiGatewayManagementApi({
 export class DisconnectHandler implements LambdaInterface {
     public async handler(event: APIGatewayEvent): Promise<{ statusCode: number }> {
         try {
+            // Gives a refresh or reconnect time to arrive first, so the room does not see them leave and return.
             await sleep(1000);
             const connectionId = event.requestContext.connectionId;
             const query = await dynamodbClient.send(new QueryCommand({
@@ -38,9 +39,7 @@ export class DisconnectHandler implements LambdaInterface {
                 }));
 
                 const userId = item.userId.S;
-                // The index is eventually consistent, so the deleted row can still come back.
-                const connections = (await getRoomConnections(roomId))
-                    .filter(connection => connection.connectionId.S != connectionId);
+                const connections = await getRoomConnections(roomId);
 
                 // The same user may still be connected from another tab or a reconnect,
                 // so only announce the departure once their last connection has gone.
@@ -64,7 +63,7 @@ export class DisconnectHandler implements LambdaInterface {
 async function getRoomConnections(roomId: string) {
     const result = await dynamodbClient.send(new QueryCommand({
         TableName: connectionsTable,
-        IndexName: "roomId-index",
+        ConsistentRead: true,
         KeyConditionExpression: "roomId = :roomId",
         ExpressionAttributeValues: {
             ':roomId': {
@@ -76,7 +75,7 @@ async function getRoomConnections(roomId: string) {
 }
 
 async function broadcastUserDisconnect(userId: string, roomConnections: any) {
-    for (const connection of roomConnections) {
+    await Promise.all(roomConnections.map(async connection => {
         const connectionId = connection.connectionId.S;
         try {
             await apiGateway.postToConnection({
@@ -91,7 +90,7 @@ async function broadcastUserDisconnect(userId: string, roomConnections: any) {
         } catch (err) {
             logger.error("Failed to send message to " + connectionId + ": " + err.message)
         }
-    }
+    }));
 }
 
 function sleep(ms: number): Promise<void> {
