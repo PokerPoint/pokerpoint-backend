@@ -43,7 +43,7 @@ export class DefaultHandler implements LambdaInterface {
             switch (action) {
                 case 'join':
                     if(!await isUserInRoom(roomId, connectionId)) {
-                        await handleUserJoin(body.displayName, roomId, connectionId, body.userId);
+                        await handleUserJoin(body.displayName, roomId, connectionId, body.userId, body.sittingOut === true);
                     } else {
                         logger.info(connectionId + " is already in the room");
                     }
@@ -65,6 +65,13 @@ export class DefaultHandler implements LambdaInterface {
                 case 'show':
                     if(await isUserInRoom(roomId, connectionId)) {
                         await showVotes(roomId, connections);
+                    } else {
+                        logger.info(connectionId + " is not part of room " + roomId);
+                    }
+                    break;
+                case 'sit-out':
+                    if(await isUserInRoom(roomId, connectionId)) {
+                        await handleSitOut(roomId, connections, body.userId, body.sittingOut === true);
                     } else {
                         logger.info(connectionId + " is not part of room " + roomId);
                     }
@@ -245,9 +252,48 @@ async function handleVote(vote: string, connections: any, roomId: string, connec
     await broadcast("vote", { userId: userId }, connections);
 }
 
-async function handleUserJoin(displayName: string, roomId: string, connectionId: string, userId: string) {
+/** Someone who sits out watches without voting, so any vote they had cast is withdrawn. */
+async function handleSitOut(roomId: string, connections: any, userId: string, sittingOut: boolean) {
+    logger.info("Entry handleSitOut")
+
+    // They may have the room open in more than one tab.
+    for (const connection of connections.filter(c => c.userId.S == userId)) {
+        try {
+            await dynamodbClient.send(new UpdateItemCommand({
+                TableName: connectionsTable,
+                Key: {
+                    roomId: { S: roomId },
+                    connectionId: { S: connection.connectionId.S },
+                },
+                UpdateExpression: "SET sittingOut = :sittingOut",
+                // Without this, a connection that has just closed would be written back.
+                ConditionExpression: "attribute_exists(connectionId)",
+                ExpressionAttributeValues: {
+                    ":sittingOut": { BOOL: sittingOut },
+                },
+            }));
+        } catch (err) {
+            if (err.name !== "ConditionalCheckFailedException") throw err;
+        }
+    }
+
+    if (sittingOut) {
+        await dynamodbClient.send(new DeleteItemCommand({
+            TableName: voteTable,
+            Key: {
+                roomId: { S: roomId },
+                // Votes are stored per user, under this name.
+                connectionId: { S: userId },
+            },
+        }));
+    }
+
+    await broadcast("sit-out", { userId, sittingOut }, connections);
+}
+
+async function handleUserJoin(displayName: string, roomId: string, connectionId: string, userId: string, sittingOut: boolean) {
     logger.info("Entry handleUserJoin")
-    await saveConnection(roomId, connectionId, displayName, userId);
+    await saveConnection(roomId, connectionId, displayName, userId, sittingOut);
 
     const rooms = await getRoom(roomId);
     const room = rooms.Items[0]
@@ -257,7 +303,8 @@ async function handleUserJoin(displayName: string, roomId: string, connectionId:
 
     const participants = connections.map(participant => ({
         userId: participant.userId.S,
-        displayName: participant.displayName.S
+        displayName: participant.displayName.S,
+        sittingOut: participant.sittingOut?.BOOL ?? false
     })) ?? [];
     const uniqueParticipantsMap = new Map();
     participants.forEach(participant => {
@@ -288,7 +335,7 @@ async function handleUserJoin(displayName: string, roomId: string, connectionId:
         })
     }).promise();
 
-    await broadcastUserJoin(roomId, displayName, userId, connections);
+    await broadcastUserJoin(roomId, displayName, userId, sittingOut, connections);
 }
 
 async function removeUser(roomId: string, connectionId: string) {
@@ -308,7 +355,7 @@ async function removeUser(roomId: string, connectionId: string) {
     }));
 }
 
-async function broadcastUserJoin(roomId: string, displayName: string, userId: string, roomConnections: any) {
+async function broadcastUserJoin(roomId: string, displayName: string, userId: string, sittingOut: boolean, roomConnections: any) {
     logger.info("Entry broadcastUserJoin")
     for (const connection of roomConnections) {
         const connectionId = connection.connectionId.S;
@@ -319,7 +366,8 @@ async function broadcastUserJoin(roomId: string, displayName: string, userId: st
                     event: "user-join",
                     data: {
                         displayName: displayName,
-                        userId: userId
+                        userId: userId,
+                        sittingOut: sittingOut
                     }
                 })
             }).promise();
@@ -374,7 +422,7 @@ async function getVotes(roomId: string) {
     }));
 }
 
-async function saveConnection(roomId: string, connectionId: string, displayName: string, userId: string) {
+async function saveConnection(roomId: string, connectionId: string, displayName: string, userId: string, sittingOut: boolean) {
     logger.info("Entry saveConnection")
     await dynamodbClient.send(new PutItemCommand({
         TableName: connectionsTable,
@@ -390,6 +438,9 @@ async function saveConnection(roomId: string, connectionId: string, displayName:
             },
             displayName: {
                 S: displayName
+            },
+            sittingOut: {
+                BOOL: sittingOut
             },
             ttl: {
                 N: getTTL()
