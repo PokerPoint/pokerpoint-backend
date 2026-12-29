@@ -9,6 +9,7 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import {APIGatewayEvent} from "aws-lambda";
 import * as AWS from 'aws-sdk';
+import {cleanText, isId, LIMITS} from "../../../shared/limits";
 
 const logger = new Logger();
 const dynamodbClient = new DynamoDBClient();
@@ -39,8 +40,13 @@ export class DefaultHandler implements LambdaInterface {
 
             logger.info("Request received", connectionId, body)
 
+            if (!isId(roomId) || !isId(body.userId ?? "none")) {
+                logger.error("Rejected a request with an invalid id");
+                return { statusCode: 400 }
+            }
+
             if (action === 'join') {
-                await handleUserJoin(body.displayName, roomId, connectionId, body.userId, body.sittingOut === true);
+                await handleUserJoin(cleanText(body.displayName, LIMITS.name) || "Guest", roomId, connectionId, body.userId, body.sittingOut === true);
                 return { statusCode: 200 }
             }
 
@@ -54,9 +60,11 @@ export class DefaultHandler implements LambdaInterface {
             }
 
             switch (action) {
-                case 'card':
-                    await handleSetCard(roomId, connections, body.name);
+                case 'card': {
+                    const ticket = cleanText(body.name, LIMITS.ticket);
+                    if (ticket) await handleSetCard(roomId, connections, ticket);
                     break;
+                }
                 case 'vote':
                     await handleVote(body.vote, connections, roomId, body.userId);
                     break;
@@ -67,7 +75,7 @@ export class DefaultHandler implements LambdaInterface {
                     await handleSitOut(roomId, connections, body.userId, body.sittingOut === true);
                     break;
                 case 'jira':
-                    await jira(roomId, body.jql, body.userId, connectionId);
+                    await jira(roomId, cleanText(body.jql, LIMITS.jql), body.userId, connectionId);
                     break;
                 default:
                     logger.error("Unknown event " + action);
@@ -239,6 +247,10 @@ async function handleVote(vote: string, connections: any, roomId: string, userId
     if (!room || room.revealed) {
         // Sent just as the cards were turned over, so it is too late to count.
         logger.info("Voting is closed in room " + roomId);
+        return;
+    }
+    if (!room.cards.L.some(card => card.S === vote)) {
+        logger.error("Rejected a vote that is not one of the room's cards");
         return;
     }
 

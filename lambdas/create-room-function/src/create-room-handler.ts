@@ -4,6 +4,9 @@ import {ConditionalCheckFailedException, DynamoDBClient, PutItemCommand} from "@
 import { v4 } from 'uuid';
 import {APIGatewayEvent, APIGatewayProxyResult, Context} from "aws-lambda";
 import {CreateRoomInput} from "./create-room-input";
+import {cleanText, isId, LIMITS} from "../../../shared/limits";
+
+class InvalidInput extends Error {}
 
 const logger = new Logger({ serviceName: "CreateRoomFunction" });
 const dynamodbClient = new DynamoDBClient();
@@ -77,6 +80,14 @@ export class CreateRoomHandler implements LambdaInterface {
                 };
             }
 
+            if (error instanceof InvalidInput) {
+                return {
+                    statusCode: 400,
+                    headers: CORS_HEADERS,
+                    body: JSON.stringify({ error: error.message }),
+                };
+            }
+
             const errorMessage = error instanceof Error ? error.message : "Unknown error";
             logger.error("Failed to create room", { error: errorMessage });
 
@@ -89,23 +100,20 @@ export class CreateRoomHandler implements LambdaInterface {
     }
 
     private validateInput(body: any): CreateRoomInput {
-        if (!body) {
-            throw new Error("Request body is missing");
+        const roomName = cleanText(body?.roomName, LIMITS.roomName);
+        if (!roomName) {
+            throw new InvalidInput("Give the room a name.");
         }
-        if (typeof body.roomName !== "string" || !body.roomName.trim()) {
-            throw new Error("roomName is required and must be a non-empty string");
+        const cards = Array.isArray(body.cards)
+            ? [...new Set<string>(body.cards.map((card: unknown) => cleanText(card, LIMITS.card)).filter(Boolean))]
+            : [];
+        if (cards.length === 0 || cards.length > LIMITS.cards) {
+            throw new InvalidInput(`A room needs between 1 and ${LIMITS.cards} cards.`);
         }
-        if (!Array.isArray(body.cards) || body.cards.length === 0 || !body.cards.every((card: any) => typeof card === "string")) {
-            throw new Error("cards must be a non-empty array of strings");
+        if (!isId(body.userUUID)) {
+            throw new InvalidInput("Could not identify your browser. Refresh the page and try again.");
         }
-        if (typeof body.userUUID !== "string" || !body.userUUID.trim()) {
-            throw new Error("userUUID is required and must be a non-empty string");
-        }
-        return {
-            roomName: body.roomName.trim(),
-            cards: body.cards,
-            userUUID: body.userUUID.trim(),
-        };
+        return { roomName, cards, userUUID: body.userUUID };
     }
 }
 

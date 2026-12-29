@@ -1,6 +1,7 @@
 import {LambdaInterface} from "@aws-lambda-powertools/commons";
 import {DynamoDBClient, QueryCommand} from "@aws-sdk/client-dynamodb";
 import {APIGatewayEvent, APIGatewayProxyResult, Context} from "aws-lambda";
+import {isId} from "../../../shared/limits";
 
 const dynamodbClient = new DynamoDBClient();
 
@@ -17,14 +18,14 @@ export class CheckRoomHandler implements LambdaInterface {
         _context: Context
     ): Promise<APIGatewayProxyResult> {
 
-        const roomId = event.queryStringParameters.roomId;
-        const result = await getRoom(roomId);
+        const roomId = event.queryStringParameters?.roomId;
+        const valid = isId(roomId) && (await getRoom(roomId)).Count > 0;
 
         return {
             statusCode: 200,
             headers: CORS_HEADERS,
             body: JSON.stringify({
-                valid: result.Count > 0
+                valid
             })
         }
 
