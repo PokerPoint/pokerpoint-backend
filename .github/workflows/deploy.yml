@@ -5,6 +5,16 @@ on:
       - main
   workflow_dispatch:
 
+# Lets the job prove who it is to AWS, instead of storing keys
+permissions:
+  contents: read
+  id-token: write
+
+# One deploy at a time, and never stop one half way
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build SAM app
@@ -19,11 +29,17 @@ jobs:
           role-to-assume: ${{ secrets.DEPLOYMENT_ROLE_ARN }}
           aws-region: eu-west-2
 
+      - name: Install packages
+        run: |
+          npm ci
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
       - name: Build SAM application
         run: sam build -t infrastructure/template.yaml --parallel
 
       - name: Deploy SAM application
-        run: sam deploy --stack-name "pokerpoint-backend" \
+        run: |
+          sam deploy --stack-name "pokerpoint-backend" \
             --no-fail-on-empty-changeset \
             --no-confirm-changeset \
             --resolve-s3 \
