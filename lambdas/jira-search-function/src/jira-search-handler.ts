@@ -58,7 +58,8 @@ export class JiraSearchHandler implements LambdaInterface {
 
         const accessToken = query.Items[0].accessToken.S;
         const cloudId = query.Items[0].cloudId.S;
-        const url = `https://api.atlassian.com/ex/jira/${cloudId}/rest/api/3/search?jql=${jql}`
+        const params = new URLSearchParams({ jql, fields: "key,summary", maxResults: "100" });
+        const url = `https://api.atlassian.com/ex/jira/${cloudId}/rest/api/3/search/jql?${params}`
 
         const result = await fetch(url, {
             method: "GET",

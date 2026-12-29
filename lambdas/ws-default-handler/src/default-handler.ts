@@ -71,7 +71,7 @@ export class DefaultHandler implements LambdaInterface {
                     break;
                 case 'jira':
                     if(await isUserInRoom(roomId, connectionId)) {
-                        await jira(roomId, connections, body.jql, body.userId);
+                        await jira(roomId, connections, body.jql, body.userId, connectionId);
                     } else {
                         logger.info(connectionId + " is not part of room " + roomId);
                     }
@@ -91,8 +91,12 @@ export class DefaultHandler implements LambdaInterface {
 }
 
 
-async function jira(roomId, connections, jql, userId) {
+async function jira(roomId, connections, jql, userId, connectionId) {
     logger.info("Entry jira, roomId=" + roomId + " jql=" + jql + ", userId=" + userId)
+    // Only the person who asked needs to hear that it failed.
+    const fail = (error: string) =>
+        broadcast("jira", { items: [], error }, [{ connectionId: { S: connectionId } }]);
+
     const query = await dynamodbClient.send(new QueryCommand({
         TableName: jiraTable,
         KeyConditionExpression: "userId = :userId",
@@ -102,36 +106,52 @@ async function jira(roomId, connections, jql, userId) {
             },
         },
     }));
-    if(query.Count > 0) {
-        const allowedRoom = query.Items[0].roomId.S;
-        const accessToken = query.Items[0].accessToken.S;
-        const cloudId = query.Items[0].cloudId.S;
-        const url = `https://api.atlassian.com/ex/jira/${cloudId}/rest/api/3/search?jql=${jql}`
 
-        if (allowedRoom == roomId) {
-            const result = await fetch(url, {
-                method: "GET",
-                headers: {
-                    "Authorization": "Bearer " + accessToken
-                }
-            })
+    // Jira is linked to one room at a time.
+    if (!query.Items?.length || query.Items[0].roomId.S != roomId) {
+        logger.info("No Jira tokens found for this room")
+        await fail("Jira is not linked to this room. Sign in to Jira again.");
+        return;
+    }
 
-            const json = await result.json();
+    const accessToken = query.Items[0].accessToken.S;
+    const cloudId = query.Items[0].cloudId.S;
 
-            const simplifiedItems = json.issues?.map(issue => ({
+    // This endpoint only returns ids unless the fields are named.
+    const params = new URLSearchParams({ jql, fields: "key,summary", maxResults: "100" });
+    const url = `https://api.atlassian.com/ex/jira/${cloudId}/rest/api/3/search/jql?${params}`
+
+    try {
+        const result = await fetch(url, {
+            method: "GET",
+            headers: {
+                "Authorization": "Bearer " + accessToken,
+                "Accept": "application/json"
+            }
+        })
+
+        if (result.status === 401 || result.status === 403) {
+            await fail("Your Jira sign-in has expired. Sign in to Jira again.");
+            return;
+        }
+
+        const json = await result.json();
+
+        if (!result.ok) {
+            logger.error("Jira search failed with " + result.status + ": " + JSON.stringify(json))
+            await fail(json.errorMessages?.join(" ") || "Jira could not run that query.");
+            return;
+        }
+
+        await broadcast("jira", {
+            items: json.issues?.map(issue => ({
                 key: issue.key,
                 summary: issue.fields.summary
-            })) || [];
-
-            await broadcast("jira", {
-                items: simplifiedItems
-            }, connections);
-
-        } else {
-            logger.info("Not allowed in this room")
-        }
-    } else {
-        logger.info("No Jira tokens found")
+            })) ?? []
+        }, connections);
+    } catch (err) {
+        logger.error("Jira search failed: " + err.message)
+        await fail("Jira could not be reached. Try again.");
     }
 }
 
